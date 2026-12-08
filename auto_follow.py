@@ -22,6 +22,11 @@ import time
 import json
 import random
 
+try:
+    import humano          # jitter/chance/navegar_feed central (raiz do projeto)
+except Exception:          # pragma: no cover
+    humano = None
+
 IG_PKG = "com.instagram.android"
 
 # ── seletores ──
@@ -2313,8 +2318,80 @@ def _estado_botao(xml, username):
     return melhor if dist < 75 else ""
 
 
+def _voltar_pra_folha(d, n=4):
+    """Volta pra folha de curtidores de forma ROBUSTA. Pulo do gato: depois de cada back, ESPERA a folha
+    re-renderizar (ela volta com um atraso; se eu checo rápido demais acho que não voltou e dou back de
+    novo — e aí FECHO a folha, que é o que fazia o 'perdido'). Só dá o próximo back se, após esperar, a
+    folha ainda não apareceu. True se terminou na folha."""
+    if _na_folha(_dump(d)):
+        return True
+    for _ in range(n):
+        d.press("back")
+        for _ in range(5):               # espera a folha reaparecer (até ~3s) antes de desistir deste back
+            _sleep(0.4, 0.7)
+            if _na_folha(_dump(d)):
+                return True
+    return False
+
+
+def _espiar_lista(d, log=None):
+    """DESVIO humano SEGURO: rola um pouco a folha pra BAIXO (corre o olho na lista) antes de seguir.
+    SÓ pra baixo de propósito: rolar 'de volta pra cima' é um dedo pra baixo, que num bottom-sheet vira o
+    gesto de FECHAR a folha — era o que dava 'perdido' (26/11, caía na thread). Usa o _scroll_folha, o
+    mesmo gesto seguro do laço. O 'abrir perfil' humano fica no aquecimento (feed, seguro); o
+    seguir-pelo-perfil seguro é o funil. Nunca levanta erro."""
+    try:
+        _scroll_folha(d)
+        _sleep(0.6, 1.3)
+    except Exception:
+        pass
+
+
+def _seguir_no_perfil(d, log=None):
+    """No perfil ABERTO, acha o 'Seguir' do CABEÇALHO (o mais alto, pra não pegar o carrossel de
+    sugestões lá embaixo) e toca. True se tocou."""
+    xml = _dump(d)
+    try:
+        _w, _h = d.window_size()
+    except Exception:
+        _w, _h = 900, 1600
+    cands = []
+    for m in re.finditer(r"<node[^>]*/?>", xml):
+        t = m.group(0)
+        if _attr(t, "text").strip() == TXT_SEGUIR:
+            bb = _bounds(t)
+            if bb and bb[1] < int(_h * 0.55):
+                cands.append((bb[1], (bb[0] + bb[2]) // 2, (bb[1] + bb[3]) // 2))
+    if not cands:
+        return False
+    cands.sort()
+    _, cx, cy = cands[0]
+    d.click(cx, cy)
+    return True
+
+
+def _seguir_pelo_perfil(d, x_abrir, y_linha, u, log=None):
+    """Modo CAUTELOSO (conta nova/queimada): abre o perfil da pessoa e segue de DENTRO dele, depois
+    volta pra folha (onde o laço confere se o follow colou pelo _estado_botao). Mais seguro e mais
+    lento que seguir pela lista. Devolve True se tocou em Seguir no perfil."""
+    try:
+        d.click(int(x_abrir), int(y_linha))
+        _sleep(1.8, 2.8)
+        ok = _seguir_no_perfil(d, log)
+        _sleep(1.0, 1.6)
+        xml = _dump(d)
+        if _dialogo_revisao(xml):
+            _confirmar_revisao(d, xml)
+            _sleep(1.0, 1.6)
+        _voltar_pra_folha(d)
+        return ok
+    except Exception:
+        _voltar_pra_folha(d)
+        return False
+
+
 def seguir_curtidores(d, log, limite=0, entre=(1, 3), pausa_cada=0, pausa_longa=(20, 60),
-                      parar_flag=None, base=0, simular=False):
+                      parar_flag=None, base=0, simular=False, pelo_perfil=False, chance_desvio=0.0):
     """Na folha de curtidores ABERTA, segue TODOS (ou até `limite`>0), um por vez relendo a
     tela a cada clique. VERIFICA se cada follow COLOU (o botão mudou de 'Seguir'); se o IG
     desfizer vários seguidos = soft-block → para. Devolve (seguidos, motivo, viu_usuarios).
@@ -2325,10 +2402,12 @@ def seguir_curtidores(d, log, limite=0, entre=(1, 3), pausa_cada=0, pausa_longa=
     viu_users = False
     prev_vis, sem_mov, desvios, nao_colou = None, 0, 0, 0
     prox_pausa = pausa_cada
+    desviados = set()        # quem já recebeu o desvio humano (abrir perfil + voltar) — não repete
     try:
         _w, _h = d.window_size()
     except Exception:
-        _h = 1600
+        _w, _h = 900, 1600
+    x_perfil = int(_w * 0.30)                        # x pra abrir o perfil tocando na LINHA (nome/avatar)
     f_top, f_bot = int(_h * 0.14), int(_h * 0.95)   # faixa Y válida p/ os botões, da tela REAL
     while True:
         if parar_flag and parar_flag():
@@ -2370,8 +2449,21 @@ def seguir_curtidores(d, log, limite=0, entre=(1, 3), pausa_cada=0, pausa_longa=
             continue
         if novo:
             u, (x, y) = novo
+            # DESVIO humano: às vezes abre o perfil da pessoa, dá uma olhada e volta, DEPOIS segue na
+            # próxima volta do laço (coordenadas relidas). É o "erro" não-padronizado que você faz na mão.
+            if (humano and not pelo_perfil and chance_desvio and u not in desviados
+                    and humano.chance(chance_desvio)):
+                desviados.add(u)
+                _log(log, f"  (desvio: dei uma olhada na lista antes de seguir @{str(u).lstrip('@')})")
+                _espiar_lista(d, log)
+                continue
             vistos.add(u)
-            d.click(x, y)
+            if pelo_perfil:
+                # modo cauteloso: segue de dentro do perfil (superfície mais segura que a lista)
+                _log(log, f"  (cauteloso: seguindo @{str(u).lstrip('@')} pelo perfil)")
+                _seguir_pelo_perfil(d, x_perfil, y, u, log)
+            else:
+                d.click(x, y)
             _sleep(*entre)
             # confirma o popup "revê esta conta" se aparecer (senão o follow não completa)
             xml2 = _dump(d)
@@ -2706,7 +2798,8 @@ def _salvar_diag_curtidas(d, autor):
 # ─────────────────────────── orquestração ─────────────────────
 def processar(d, log, nome_chat="vaitomanoquasenada", max_posts=0, limite_follows_run=0,
               delay_post=(90, 240), entre=(1, 3), pausa_cada=0, pausa_longa=(20, 60),
-              inicio=None, parar_flag=None, simular=False, conta=None):
+              inicio=None, parar_flag=None, simular=False, conta=None,
+              pelo_perfil=False, chance_desvio=0.0):
     """Fluxo: entra no chat → sobe até a fronteira (último reagido) → processa os posts SEM
     reação em ordem de envio (mais antigo primeiro) → ao seguir TODOS os curtidores, reage ❤️
     pra marcar. Para na hora se bloquear. Devolve dict com o saldo.
@@ -2864,7 +2957,8 @@ def processar(d, log, nome_chat="vaitomanoquasenada", max_posts=0, limite_follow
         seguidos, motivo, viu = seguir_curtidores(d, log, limite=restante, entre=entre,
                                                   pausa_cada=pausa_cada, pausa_longa=pausa_longa,
                                                   parar_flag=parar_flag, base=total_follows,
-                                                  simular=simular)
+                                                  simular=simular, pelo_perfil=pelo_perfil,
+                                                  chance_desvio=chance_desvio)
         total_follows += seguidos
         _log(log, f"  post: +{seguidos} follows ({motivo})")
 
