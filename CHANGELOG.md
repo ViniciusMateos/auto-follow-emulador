@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.7.0] — 2026-12-08
+
+### Adicionado
+- feat: **humanização** — modo cauteloso que segue de dentro do perfil (`pelo_perfil`), desvio opcional que espia a lista de seguidores antes de seguir (`chance_desvio`) e jitter central no tap (variação pequena no ponto do toque). Quebra o padrão de rajada que o IG mais pega
+
 ## [1.6.0] — 2026-11-17
 
 ### Adicionado
